@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { WatchResult } from '../types';
 import { relativeTime } from '../lib/format';
 import {
@@ -16,26 +16,34 @@ export function ResultCard({
   item,
   onAnalyze,
   analyzing,
+  analysisDisabled,
   isNew,
   badge,
 }: {
   item: WatchResult;
   onAnalyze?: (item: WatchResult) => void;
   analyzing?: boolean;
+  analysisDisabled?: boolean;
   isNew?: boolean;
   badge?: ReactNode;
 }) {
   const ai = item.ai;
   const suspicious = ai && !ai.isReal;
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null);
+  const copied = copyStatus === 'copied';
+
+  useEffect(() => {
+    if (!copyStatus) return;
+    const timer = window.setTimeout(() => setCopyStatus(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus]);
 
   async function copyLink() {
     try {
       await navigator.clipboard.writeText(item.url);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      setCopyStatus('copied');
     } catch {
-      /* 剪贴板不可用时静默 */
+      setCopyStatus('failed');
     }
   }
 
@@ -65,7 +73,7 @@ export function ResultCard({
             rel="noreferrer"
             className="group mt-1.5 inline-flex items-baseline gap-1.5 text-sm font-bold leading-6 text-ink hover:text-accent-deep"
           >
-            <span className="line-clamp-2">{item.title}</span>
+            <span className="line-clamp-2 break-all">{item.title}</span>
             <ExternalIcon className="size-3 shrink-0 self-center text-muted opacity-0 transition-opacity group-hover:opacity-100" />
           </a>
           <p className="mt-0.5 font-mono text-[11px] font-semibold text-muted">
@@ -89,7 +97,7 @@ export function ResultCard({
               size="sm"
               className="shrink-0"
               onClick={() => onAnalyze(item)}
-              disabled={analyzing}
+              disabled={analyzing || analysisDisabled}
               title="AI 研判"
             >
               {analyzing ? <Spinner className="size-3.5" /> : <SparkIcon className="size-3.5" />}
@@ -99,13 +107,17 @@ export function ResultCard({
         </div>
       </div>
 
+      {copyStatus === 'failed' && (
+        <p className="mt-1 text-xs font-semibold text-ink-soft" role="status">复制失败，可打开原文后复制地址。</p>
+      )}
+
       {/* AI 分析结论 */}
       {ai && (
         <div className="mt-2.5 rounded-btn border-toon-sm bg-yellow-soft px-3.5 py-2.5">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
             <ImportanceTag level={ai.importance} />
             <RelevanceMeter value={ai.relevance} />
-            <span className="text-xs font-semibold text-muted">vs 相关度</span>
+            <span className="text-xs font-semibold text-ink-soft">相关度</span>
           </div>
           <p className="mt-1.5 text-[13px] font-semibold leading-relaxed text-ink-soft">{ai.summary}</p>
           {ai.reason && (

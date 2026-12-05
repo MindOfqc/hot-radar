@@ -341,6 +341,7 @@ function normalize60sItem(item, id) {
       url,
       heat,
       heatLabel: item.score_desc ?? formatHeat(heat),
+      cover: safeUrl(item.cover),
     };
   }
   const heat =

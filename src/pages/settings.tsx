@@ -158,7 +158,7 @@ function SettingsNotifyCard({ settings, setSettings }: {
         ? '浏览器已拒绝通知授权,请在地址栏权限设置中恢复'
         : permission === 'default'
           ? '开启时将请求浏览器授权'
-          : '已授权,发现重要热点时弹出系统通知';
+          : '浏览器已授权，可用上方开关控制系统通知。';
 
   return (
     <Card className="p-5">
@@ -205,7 +205,7 @@ function SettingsScanCard({ settings, setSettings }: {
             <option value="30">每 30 分钟</option>
           </select>
           <p className="mt-1.5 text-xs font-semibold leading-relaxed text-muted">
-            页面打开期间按间隔自动重新扫描全部监控中的关键词;切到后台或无新内容时不打扰。自动扫描只入库和通知,不消耗 AI 额度。
+            热点雷达在前台打开时，定时扫描未暂停的关键词和关注点。关键词自动扫描只做匹配，开启 AI 精排的关注点会调用模型。
           </p>
         </div>
         <label className="block">

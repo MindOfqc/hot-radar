@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
+  AiAnalysis,
   AiDigest,
   BoardId,
   Focus,
@@ -7,25 +8,16 @@ import type {
   Keyword,
   WatchResult,
 } from '../types';
-import { IMPORTANCE_ORDER, combinedExclude } from '../types';
+import { IMPORTANCE_ORDER } from '../types';
 import { BOARDS } from '../lib/boards';
-import {
-  scanKeyword,
-  scanKeywords,
-  mergeHistory,
-  type ScanOutcome,
-} from '../lib/aggregate';
 import { analyzeBatch, analyzeDigest, analyzeItem, type BatchProgress } from '../lib/ai';
-import {
-  applyFocusCandidates,
-  buildFocusTerms,
-  clearFocusCache,
-  focusScanKey,
-} from '../lib/focus';
+import { clearFocusCache } from '../lib/focus';
+import { useMonitorScans } from '../lib/monitor-scans';
 import {
   downloadFile,
   focusKey,
   loadFocusResults,
+  loadJson,
   loadWatch,
   saveJson,
   uid,
@@ -34,17 +26,18 @@ import {
   watchKey,
   removeKey,
 } from '../lib/storage';
-import { clockTime, formatDateTime, relativeTime } from '../lib/format';
+import { formatDateTime, relativeTime } from '../lib/format';
 import { useNotices, notifyBrowser } from '../lib/notices';
 import {
   Badge,
   Button,
   Card,
   EmptyState,
-  ImportanceTag,
   Spinner,
   Toggle,
 } from '../components/ui';
+import { DigestCard } from '../components/digest-card';
+import { ScanFeedback, scanEmptyTitle } from '../components/monitor-scan-status';
 import { ResultCard } from '../components/result-card';
 import { FocusEditor } from '../components/focus-editor';
 import { FocusPanel } from '../components/focus-panel';
@@ -123,105 +116,33 @@ function resultMarkdown(item: WatchResult): string {
   return `- ${markdownLink(item.title, item.url)} · ${meta}${ai}`;
 }
 
-function DigestCard({
-  digest,
-  busy,
-  aiReady,
-  hasResults,
-  onGenerate,
-}: {
-  digest: AiDigest;
-  busy: boolean;
-  aiReady: boolean;
-  hasResults: boolean;
-  onGenerate: () => void;
-}) {
-  return (
-    <Card className="p-4 sm:p-5">
-      <div className="mb-3 flex flex-wrap items-center gap-2.5">
-        <span className="grid size-9 shrink-0 -rotate-3 place-items-center rounded-blob-2 border-toon bg-accent-soft shadow-toon-sm">
-          <FileTextIcon className="size-5" />
-        </span>
-        <div className="min-w-0">
-          <h3 className="text-sm font-black">AI 热点简报</h3>
-          <p className="font-mono text-[10px] font-bold text-muted">
-            基于 {digest.covered} 条 · {formatDateTime(digest.generatedAt)}
-            {digest.model ? ` · ${digest.model}` : ''}
-          </p>
-        </div>
-        <Button
-          size="sm"
-          className="ml-auto"
-          onClick={onGenerate}
-          disabled={!aiReady || busy || !hasResults}
-          title={aiReady ? '基于当前结果重新生成' : '请先在设置中配置 AI 密钥'}
-        >
-          {busy ? <Spinner className="size-3.5" /> : <SparkIcon className="size-3.5" />}
-          {busy ? '生成中…' : '重新生成'}
-        </Button>
-      </div>
-
-      <p className="text-[15px] font-black leading-6 text-ink">{digest.headline}</p>
-      <p className="mt-1.5 text-[13px] font-semibold leading-relaxed text-ink-soft">
-        {digest.overview}
-      </p>
-
-      {digest.points.length > 0 && (
-        <div className="mt-3 space-y-1.5 border-t-[2.5px] border-dashed border-ink/15 pt-3">
-          {digest.points.map((point, index) => (
-            <div key={`${point.text}-${index}`} className="flex items-start gap-2">
-              <span className="mt-0.5 shrink-0">
-                <ImportanceTag level={point.level} />
-              </span>
-              <span className="text-[13px] font-semibold leading-relaxed text-ink-soft">
-                {point.text}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {digest.watch.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-black text-muted">接下来关注</span>
-          {digest.watch.map((item, index) => (
-            <Badge key={`${item}-${index}`} tone="neutral">
-              {item}
-            </Badge>
-          ))}
-        </div>
-      )}
-    </Card>
-  );
-}
-
 /* ============ 单个关键词的监控面板 ============ */
 
 function KeywordPanel({
   kw,
   onUpdate,
-  onCountChange,
 }: {
   kw: Keyword;
   onUpdate: (patch: Partial<Keyword>) => void;
-  onCountChange?: (count: number) => void;
 }) {
-  const [results, setResults] = useLocalState<WatchResult[]>(watchKey(kw.id), []);
-  const resultsRef = useRef(results);
-  resultsRef.current = results;
+  const [results] = useLocalState<WatchResult[]>(watchKey(kw.id), []);
   const [settings] = useSettings();
-  const [digest, setDigest] = useLocalState<AiDigest | null>(`digest:${kw.id}`, null);
+  const [digest, setDigest] = useLocalState<AiDigest | null>('digest:' + kw.id, null);
   const { push } = useNotices();
+  const { run, states } = useMonitorScans();
+  const status = states[watchKey(kw.id)];
+  const scanning = Boolean(status?.scanning);
 
-  const [scanning, setScanning] = useState(false);
-  const [stats, setStats] = useState<ScanOutcome['sourceStats'] | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiProgress, setAiProgress] = useState<BatchProgress | null>(null);
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [digestBusy, setDigestBusy] = useState(false);
   const [aiError, setAiError] = useState('');
-  const [newIds, setNewIds] = useState<Set<string>>(() => new Set());
   const [excludeDraft, setExcludeDraft] = useState(kw.exclude ?? '');
+
+  useEffect(() => {
+    setExcludeDraft(kw.exclude ?? '');
+  }, [kw.exclude]);
 
   const [fSource, setFSource] = useState<'all' | BoardId>('all');
   const [fImp, setFImp] = useState<'all' | Importance>('all');
@@ -231,18 +152,22 @@ function KeywordPanel({
   const aiReady = Boolean(settings.openrouterKey);
   const aiConfig = { apiKey: settings.openrouterKey, model: settings.model };
 
-  useEffect(() => {
-    onCountChange?.(results.length);
-  }, [results.length, onCountChange]);
-
-  function noticeHigh(item: WatchResult) {
-    if (!item.ai || !['high', 'urgent'].includes(item.ai.importance)) return;
+  function storeAnalysis(item: WatchResult, analysis: AiAnalysis) {
+    const history = loadWatch(kw.id);
+    const previous = history.find((result) => result.id === item.id);
+    if (!previous) return;
+    saveJson(watchKey(kw.id), history.map((result) =>
+      result.id === item.id ? { ...result, ai: analysis } : result,
+    ));
+    if (!['high', 'urgent'].includes(analysis.importance) || previous.ai?.importance === analysis.importance) return;
     push({
-      title: `【${item.ai.importance === 'urgent' ? '紧急' : '重要'}】${kw.text}`,
-      body: `${item.title.slice(0, 60)} — ${item.ai.summary}`,
+      title: (analysis.importance === 'urgent' ? '【紧急】' : '【重要】') + kw.text,
+      body: item.title.slice(0, 60) + ' — ' + analysis.summary,
       keywordId: kw.id,
     });
-    notifyBrowser(`热点雷达 · ${kw.text}`, `${item.title.slice(0, 70)}`);
+    if (loadJson<{ browserNotify?: boolean }>('settings', {}).browserNotify) {
+      notifyBrowser('热点雷达 · ' + kw.text, item.title.slice(0, 70));
+    }
   }
 
   async function runAi(items: WatchResult[]): Promise<number> {
@@ -256,14 +181,7 @@ function KeywordPanel({
         kw.text,
         items,
         (item, analysis) => {
-          setResults((prev) =>
-            prev.map((r) =>
-              r.id === item.id ? { ...r, ai: analysis ?? r.ai ?? undefined } : r,
-            ),
-          );
-          if (analysis) {
-            noticeHigh({ ...item, ai: analysis });
-          }
+          if (analysis) storeAnalysis(item, analysis);
         },
         (p) => setAiProgress(p),
       );
@@ -279,48 +197,18 @@ function KeywordPanel({
   }
 
   async function scan() {
-    setScanning(true);
     setAiError('');
-    setNewIds(new Set());
-    try {
-      const outcome = await scanKeyword(kw.text, {
-        exclude: combinedExclude(kw.exclude, settings),
-        force: true,
-      });
-      const known = new Set(resultsRef.current.map((item) => item.id));
-      const added = outcome.results.filter((item) => !known.has(item.id));
-      setResults((prev) => mergeHistory(prev, outcome.results).merged);
-      setStats(outcome.sourceStats);
-      setNewIds(new Set(added.map((item) => item.id)));
-      onUpdate({ lastScanAt: Date.now() });
-
-      if (added.length > 0) {
-        push({
-          title: `「${kw.text}」发现 ${added.length} 条新内容`,
-          body: added
-            .slice(0, 3)
-            .map((a) => a.title.slice(0, 30))
-            .join(' / '),
-          keywordId: kw.id,
-        });
-        notifyBrowser(`热点雷达 · ${kw.text}`, `发现 ${added.length} 条新内容`);
-        if (kw.autoAi) await runAi(added.slice(0, 10));
-      }
-    } catch (error) {
-      setAiError(error instanceof Error ? error.message : '扫描失败,请稍后重试');
-    } finally {
-      setScanning(false);
-    }
+    const added = await run(kw);
+    if (kw.autoAi) await runAi(added.slice(0, 10));
   }
 
   async function analyzeOne(item: WatchResult) {
-    if (!aiReady) return;
+    if (!aiReady || analyzingId || scanning || aiBusy || digestBusy) return;
     setAnalyzingId(item.id);
     setAiError('');
     try {
       const analysis = await analyzeItem(aiConfig, kw.text, item);
-      setResults((prev) => prev.map((r) => (r.id === item.id ? { ...r, ai: analysis } : r)));
-      noticeHigh({ ...item, ai: analysis });
+      storeAnalysis(item, analysis);
     } catch (error) {
       setAiError(error instanceof Error ? error.message : '研判失败,请稍后重试');
     } finally {
@@ -338,7 +226,8 @@ function KeywordPanel({
     setDigestBusy(true);
     setAiError('');
     try {
-      setDigest(await analyzeDigest(aiConfig, kw.text, results));
+      const next = await analyzeDigest(aiConfig, kw.text, results);
+      if (loadJson<Keyword[]>('keywords', []).some((keyword) => keyword.id === kw.id)) setDigest(next);
     } catch (error) {
       setAiError(error instanceof Error ? error.message : '简报生成失败,请稍后重试');
     } finally {
@@ -431,11 +320,11 @@ function KeywordPanel({
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
               <TargetIcon className="size-6 shrink-0" />
-              <h2 className="truncate text-lg font-black tracking-tight">{kw.text}</h2>
+              <h2 className="break-all text-lg font-black tracking-tight">{kw.text}</h2>
               {kw.paused && <Badge tone="neutral">已暂停</Badge>}
             </div>
-            <p className="mt-1 font-mono text-xs font-bold text-muted">
-              累计 {results.length} 条 · 已研判 {analyzedCount} 条
+            <p className="mt-1 text-xs font-semibold text-ink-soft">
+              累计 {results.length} 条{(aiReady || analyzedCount > 0) && ` · 已研判 ${analyzedCount} 条`}
               {kw.lastScanAt && ` · 上次扫描 ${relativeTime(kw.lastScanAt)}`}
             </p>
           </div>
@@ -443,14 +332,14 @@ function KeywordPanel({
             <Button
               variant="primary"
               onClick={scan}
-              disabled={scanning || kw.paused || aiBusy || digestBusy}
+              disabled={scanning || kw.paused || aiBusy || digestBusy || !!analyzingId}
             >
               {scanning ? <Spinner className="size-4" /> : <SearchIcon className="size-4" />}
               {scanning ? '扫描中…' : '立即扫描'}
             </Button>
             <Button
               onClick={() => runAi(pendingAi)}
-              disabled={aiBusy || digestBusy || scanning || !aiReady || pendingAi.length === 0}
+              disabled={aiBusy || digestBusy || scanning || !aiReady || !!analyzingId || pendingAi.length === 0}
               title={aiReady ? '批量研判尚未分析的命中内容' : '请先在设置中配置 AI 密钥'}
             >
               {aiBusy ? <Spinner className="size-4" /> : <SparkIcon className="size-4" />}
@@ -458,7 +347,7 @@ function KeywordPanel({
             </Button>
             <Button
               onClick={generateDigest}
-              disabled={digestBusy || aiBusy || scanning || !aiReady || results.length === 0}
+              disabled={digestBusy || aiBusy || scanning || !aiReady || !!analyzingId || results.length === 0}
               title={aiReady ? '基于当前结果生成一份热点简报' : '请先在设置中配置 AI 密钥'}
             >
               {digestBusy ? <Spinner className="size-4" /> : <FileTextIcon className="size-4" />}
@@ -474,20 +363,7 @@ function KeywordPanel({
           </div>
         </div>
 
-        {/* 源命中统计 */}
-        {stats && (
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {stats.map((s) => (
-              <Badge key={s.source} tone={s.matched > 0 ? 'accent' : 'neutral'}>
-                {s.ok
-                  ? s.matched > 0
-                    ? `· ${boardName(s.source)} ${s.matched} 命中`
-                    : `${boardName(s.source)} 0`
-                  : `${boardName(s.source)} 失败`}
-              </Badge>
-            ))}
-          </div>
-        )}
+        <ScanFeedback status={status} />
 
         {/* AI 进度条 */}
         {aiBusy && aiProgress && (
@@ -512,11 +388,13 @@ function KeywordPanel({
         )}
 
         <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 border-t-[3px] border-dashed border-ink/15 pt-3">
-          <Toggle
-            checked={kw.autoAi}
-            onChange={(v) => onUpdate({ autoAi: v })}
-            label="扫描后自动 AI 研判"
-          />
+          {aiReady && (
+            <Toggle
+              checked={kw.autoAi}
+              onChange={(v) => onUpdate({ autoAi: v })}
+              label="手动扫描后自动研判"
+            />
+          )}
           <label className="flex items-center gap-1.5 text-xs font-bold text-ink-soft">
             排除词
             <input
@@ -524,17 +402,18 @@ function KeywordPanel({
               onChange={(e) => setExcludeDraft(e.target.value)}
               onBlur={commitExclude}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
               }}
               placeholder="广告,抽奖"
               aria-label="排除词,逗号分隔"
-              title="命中这些词的内容会被忽略,逗号或空格分隔"
+              title="影响后续扫描，逗号或空格分隔"
+              maxLength={200}
               className="h-7 w-32 rounded-[9px] border-[2.5px] border-ink bg-surface px-2 text-xs font-bold text-ink outline-none placeholder:font-medium placeholder:text-muted focus:shadow-toon-sm"
             />
           </label>
-          <span className={`text-xs font-bold ${aiReady ? 'text-ok' : 'text-warn'}`}>
-            {aiReady ? `● AI 已就绪(${settings.model})` : '● 未配置 AI 密钥,前往设置页填写'}
-          </span>
+          {!aiReady && (
+            <a href="#/settings" className="text-xs font-bold text-ink underline underline-offset-2">配置 AI（可选）</a>
+          )}
         </div>
       </Card>
 
@@ -549,73 +428,66 @@ function KeywordPanel({
       )}
 
       {/* 过滤条 */}
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          value={fText}
-          onChange={(e) => setFText(e.target.value)}
-          placeholder="过滤标题…"
-          aria-label="过滤监控结果"
-          className="h-8 w-32 rounded-btn border-[3px] border-ink bg-surface px-2.5 text-[13px] font-bold text-ink outline-none placeholder:font-medium placeholder:text-muted focus:shadow-toon-sm"
-        />
-        <select
-          value={fSource}
-          onChange={(e) => setFSource(e.target.value as typeof fSource)}
-          className={SELECT_CLS}
-        >
-          <option value="all">全部来源</option>
-          {BOARDS.map((b) => (
-            <option key={b.id} value={b.id}>
-              {b.name}
-            </option>
-          ))}
-        </select>
-        <select
-          value={fImp}
-          onChange={(e) => setFImp(e.target.value as typeof fImp)}
-          className={SELECT_CLS}
-        >
-          <option value="all">全部重要度</option>
-          {IMPORTANCE_ORDER.map((i) => (
-            <option key={i} value={i}>
-              {{ urgent: '紧急', high: '重要', medium: '一般', low: '边缘' }[i]}
-            </option>
-          ))}
-        </select>
-        <select
-          value={fSort}
-          onChange={(e) => setFSort(e.target.value as typeof fSort)}
-          className={SELECT_CLS}
-        >
-          <option value="heat">按热度</option>
-          <option value="relevance">按相关度</option>
-          <option value="time">按捕获时间</option>
-        </select>
-        <span className="ml-auto font-mono text-xs font-bold text-muted">{filtered.length} 条</span>
-      </div>
+      {results.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={fText}
+            onChange={(e) => setFText(e.target.value)}
+            placeholder="搜索标题或摘要"
+            aria-label="过滤监控结果"
+            className="h-8 w-32 rounded-btn border-[3px] border-ink bg-surface px-2.5 text-[13px] font-bold text-ink outline-none placeholder:font-medium placeholder:text-muted focus:shadow-toon-sm"
+          />
+          <select
+            aria-label="按来源筛选"
+            value={fSource}
+            onChange={(e) => setFSource(e.target.value as typeof fSource)}
+            className={SELECT_CLS}
+          >
+            <option value="all">全部来源</option>
+            {BOARDS.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="按重要度筛选"
+            value={fImp}
+            onChange={(e) => setFImp(e.target.value as typeof fImp)}
+            className={SELECT_CLS}
+          >
+            <option value="all">全部重要度</option>
+            {IMPORTANCE_ORDER.map((i) => (
+              <option key={i} value={i}>
+                {{ urgent: '紧急', high: '重要', medium: '一般', low: '边缘' }[i]}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="监控结果排序"
+            value={fSort}
+            onChange={(e) => setFSort(e.target.value as typeof fSort)}
+            className={SELECT_CLS}
+          >
+            <option value="heat">按热度</option>
+            <option value="relevance">按相关度</option>
+            <option value="time">按捕获时间</option>
+          </select>
+          <span className="ml-auto font-mono text-xs font-bold text-muted">{filtered.length} 条</span>
+        </div>
+      )}
 
       {/* 结果列表 */}
       <Card>
         {filtered.length === 0 ? (
           <EmptyState
             icon={<TargetIcon className="size-7" />}
-            title={results.length === 0 ? '还没有扫描记录' : '当前过滤条件下没有内容'}
-            desc={
-              results.length === 0
-                ? '点击「立即扫描」,将从各平台热榜与 HackerNews 聚合查找相关内容'
-                : '换个来源、重要度或过滤词试试'
-            }
-            action={
-              results.length === 0 ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={scan}
-                  disabled={scanning || aiBusy || digestBusy || kw.paused}
-                >
-                  {scanning ? '扫描中…' : '立即扫描'}
-                </Button>
-              ) : undefined
-            }
+            title={results.length === 0 ? scanEmptyTitle(status, kw.lastScanAt) : '当前筛选条件下没有内容'}
+            desc={results.length > 0
+              ? '可以更改来源、重要度或搜索词。'
+              : kw.paused ? '恢复监控后可继续扫描。'
+              : !scanning && !kw.lastScanAt && !status?.error ? '点击上方「立即扫描」查找各平台的相关内容。'
+              : undefined}
           />
         ) : (
           filtered.map((item) => (
@@ -624,12 +496,65 @@ function KeywordPanel({
               item={item}
               onAnalyze={aiReady ? analyzeOne : undefined}
               analyzing={analyzingId === item.id}
-              isNew={newIds.has(item.id)}
+              analysisDisabled={!!analyzingId || scanning || aiBusy || digestBusy}
+              isNew={status?.added.some((result) => result.id === item.id)}
             />
           ))
         )}
       </Card>
     </div>
+  );
+}
+
+function MonitorRuleRow({
+  name, selected, paused, count, lastScanAt, onSelect, onToggle, onDelete,
+}: {
+  name: string;
+  selected: boolean;
+  paused: boolean;
+  count: number;
+  lastScanAt?: number;
+  onSelect: () => void;
+  onToggle: () => void;
+  onDelete: () => void;
+}) {
+  const action = paused ? '恢复监控' : '暂停监控';
+  return (
+    <div className={'flex items-center gap-1 rounded-nav border-[3px] px-1 ' +
+      (selected ? 'border-ink bg-yellow shadow-toon-sm' : 'border-transparent hover:bg-paper')}>
+      <button
+        type="button"
+        onClick={onSelect}
+        aria-current={selected ? 'true' : undefined}
+        title={name}
+        className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-btn px-2 py-1 text-left focus-visible:outline-2 focus-visible:outline-ink"
+      >
+        <span aria-hidden="true" className={'size-2.5 shrink-0 rounded-full ' + (paused ? 'bg-muted' : 'bg-teal')} />
+        <span className="min-w-0">
+          <span className="block truncate text-sm font-extrabold text-ink">{name}</span>
+          <span className="block text-xs font-semibold text-ink-soft">
+            {paused ? '已暂停 · ' : ''}{count} 条{lastScanAt ? ' · ' + relativeTime(lastScanAt) : ''}
+          </span>
+        </span>
+      </button>
+      <button type="button" onClick={onToggle} title={action} aria-label={action + ' ' + name}
+        className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-btn text-ink hover:bg-surface lg:size-9">
+        {paused ? <PlayIcon className="size-4" /> : <PauseIcon className="size-4" />}
+      </button>
+      <button type="button" onClick={onDelete} title="删除" aria-label={'删除 ' + name}
+        className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-btn text-ink hover:bg-surface hover:text-danger lg:size-9">
+        <TrashIcon className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+function AutoScanInfo({ minutes }: { minutes: number }) {
+  return (
+    <p className="px-1 text-xs font-semibold text-ink-soft">
+      {minutes > 0 ? '自动扫描：每 ' + minutes + ' 分钟' : '自动扫描已关闭'}
+      {' · '}<a href="#/settings" className="underline underline-offset-2">扫描设置</a>
+    </p>
   );
 }
 
@@ -645,18 +570,13 @@ export default function MonitorPage({
   const [keywords, setKeywords] = useLocalState<Keyword[]>('keywords', []);
   const [focuses, setFocuses] = useLocalState<Focus[]>('focuses', []);
   const [settings] = useSettings();
-  const { push } = useNotices();
   const [draft, setDraft] = useState('');
-  const [counts, setCounts] = useState<Record<string, number>>({});
-  const [focusCounts, setFocusCounts] = useState<Record<string, number>>({});
+  const [keywordError, setKeywordError] = useState('');
   const [editingFocus, setEditingFocus] = useState<Focus | 'new' | null>(null);
-  const [autoScanAt, setAutoScanAt] = useState(0);
 
-  const keywordsRef = useRef(keywords);
-  keywordsRef.current = keywords;
-  const focusesRef = useRef(focuses);
-  focusesRef.current = focuses;
-  const autoScanningRef = useRef(false);
+  useEffect(() => {
+    setEditingFocus(null);
+  }, [params.focus, params.kw, params.mode]);
 
   const valid = params.kw && keywords.some((k) => k.id === params.kw);
   const selectedId = valid ? params.kw : keywords[0]?.id;
@@ -667,105 +587,16 @@ export default function MonitorPage({
   const selectedFocusId = validFocus ? params.focus : focuses[0]?.id;
   const selectedFocus = focuses.find((f) => f.id === selectedFocusId);
 
-  /* 页面打开期间的自动扫描:关键词与关注点共享一轮热榜拉取,关注点再走 AI 精排 */
-  useEffect(() => {
-    const minutes = settings.autoScanMinutes;
-    if (!minutes) return;
-
-    async function tick() {
-      if (document.visibilityState !== 'visible' || autoScanningRef.current) return;
-      const activeKeywords = keywordsRef.current.filter((k) => !k.paused);
-      const activeFocuses = focusesRef.current.filter((f) => !f.paused);
-      if (activeKeywords.length === 0 && activeFocuses.length === 0) return;
-      autoScanningRef.current = true;
-      try {
-        const focusKeys = activeFocuses.map((focus) => focusScanKey(focus.id));
-        const texts = [...activeKeywords.map((kw) => kw.text), ...focusKeys];
-        const terms = Object.fromEntries(
-          activeFocuses.map((focus) => [focusScanKey(focus.id), buildFocusTerms(focus)]),
-        );
-        const hnQueries = Object.fromEntries(
-          activeFocuses.map((focus) => [focusScanKey(focus.id), focus.name]),
-        );
-        const excludes = Object.fromEntries([
-          ...activeKeywords.map((kw) => [kw.text, combinedExclude(kw.exclude, settings)]),
-          ...activeFocuses.map((focus) => [
-            focusScanKey(focus.id),
-            combinedExclude(focus.exclude, settings),
-          ]),
-        ]);
-
-        const outcomes = await scanKeywords(texts, { terms, hnQueries, excludes });
-        const now = Date.now();
-
-        for (const kw of activeKeywords) {
-          const outcome = outcomes[kw.text];
-          if (!outcome) continue;
-          const { merged, added } = mergeHistory(loadWatch(kw.id), outcome.results);
-          saveJson(watchKey(kw.id), merged);
-          setKeywords((prev) =>
-            prev.map((k) => (k.id === kw.id ? { ...k, lastScanAt: now } : k)),
-          );
-          if (added.length > 0) {
-            push({
-              title: `「${kw.text}」发现 ${added.length} 条新内容`,
-              body: added
-                .slice(0, 3)
-                .map((a) => a.title.slice(0, 30))
-                .join(' / '),
-              keywordId: kw.id,
-            });
-            notifyBrowser(`热点雷达 · ${kw.text}`, `发现 ${added.length} 条新内容`);
-          }
-        }
-
-        for (const focus of activeFocuses) {
-          const outcome = outcomes[focusScanKey(focus.id)];
-          if (!outcome) continue;
-          const applied = await applyFocusCandidates(focus, outcome.results, settings);
-          setFocuses((prev) =>
-            prev.map((f) => (f.id === focus.id ? { ...f, lastScanAt: now } : f)),
-          );
-          if (applied.added.length > 0) {
-            push({
-              title: `【关注点】${focus.name} 发现 ${applied.added.length} 条`,
-              body: applied.added
-                .slice(0, 3)
-                .map((item) => item.title.slice(0, 30))
-                .join(' / '),
-              focusId: focus.id,
-            });
-            notifyBrowser(
-              `热点雷达 · ${focus.name}`,
-              `关注点发现 ${applied.added.length} 条新内容`,
-            );
-          }
-        }
-
-        setAutoScanAt(now);
-      } catch {
-        /* 自动扫描失败静默,等待下个周期 */
-      } finally {
-        autoScanningRef.current = false;
-      }
-    }
-
-    const timer = window.setInterval(() => void tick(), minutes * 60_000);
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void tick();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [settings, push, setKeywords, setFocuses]);
-
   function addKeyword() {
     const text = draft.trim();
-    if (!text) return;
-    if (keywords.some((k) => k.text.toLowerCase() === text.toLowerCase())) {
-      setDraft('');
+    if (!text) {
+      setKeywordError('请输入要监控的关键词。');
+      return;
+    }
+    const existing = keywords.find((keyword) => keyword.text.toLowerCase() === text.toLowerCase());
+    if (existing) {
+      setKeywordError('该关键词已存在，已切换到原监控。');
+      navigate('monitor?kw=' + encodeURIComponent(existing.id));
       return;
     }
     const kw: Keyword = {
@@ -777,6 +608,7 @@ export default function MonitorPage({
     };
     setKeywords((list) => [kw, ...list]);
     setDraft('');
+    setKeywordError('');
     navigate(`monitor?kw=${kw.id}`);
   }
 
@@ -795,13 +627,9 @@ export default function MonitorPage({
   function saveFocus(next: Focus) {
     setFocuses((list) => {
       const exists = list.some((focus) => focus.id === next.id);
-      return exists ? list.map((focus) => (focus.id === next.id ? next : focus)) : [next, ...list];
+      return exists ? list.map((focus) => (focus.id === next.id ? { ...next, paused: focus.paused, lastScanAt: focus.lastScanAt } : focus)) : [next, ...list];
     });
     setEditingFocus(null);
-    setFocusCounts((prev) => ({
-      ...prev,
-      [next.id]: loadFocusResults(next.id).length,
-    }));
     navigate(`monitor?focus=${next.id}`);
   }
 
@@ -828,97 +656,45 @@ export default function MonitorPage({
           <ModeSwitch focusMode navigate={navigate} />
         </div>
 
-        <div className="space-y-3">
+        <div className={editingFocus ? 'hidden space-y-3 lg:block' : 'space-y-3'}>
           <Card className="p-3">
             <Button
               variant="primary"
               className="w-full"
               onClick={() => setEditingFocus('new')}
+              disabled={editingFocus === 'new'}
             >
               <PlusIcon className="size-4" /> 新建关注点
             </Button>
-            <p className="mt-2 text-[11px] font-semibold leading-relaxed text-muted">
-              用一句自然语言描述兴趣；标签留空时保存会调用一次 AI 提取。
-            </p>
           </Card>
 
-          <Card className="p-1.5">
-            {focuses.length === 0 ? (
-              <p className="px-4 py-8 text-center text-[13px] font-semibold leading-relaxed text-muted">
-                还没有关注点
-                <br />
-                新建一个，让 AI 帮你盯热点
-              </p>
-            ) : (
-              focuses.map((focus) => {
-                const on = focus.id === selectedFocusId && !editingFocus;
-                const count = focusCounts[focus.id] ?? loadFocusResults(focus.id).length;
-                return (
-                  <div
-                    key={focus.id}
-                    className={`group flex cursor-pointer items-center gap-2 rounded-nav border-[3px] border-transparent px-3 py-2.5 transition-all duration-100 ${
-                      on ? '-rotate-1 border-ink bg-yellow shadow-toon-sm' : 'hover:bg-paper'
-                    }`}
-                    onClick={() => {
-                      setEditingFocus(null);
-                      navigate(`monitor?focus=${focus.id}`);
-                    }}
-                  >
-                    <span
-                      className={`size-2.5 shrink-0 rounded-blob-3 ${
-                        focus.paused ? 'bg-muted' : on ? 'bg-accent' : 'bg-teal'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13px] font-extrabold text-ink">{focus.name}</p>
-                      <p className="font-mono text-[10px] font-bold text-muted">
-                        {focus.paused ? '已暂停' : `≥ ${focus.minScore} 分`} · {count} 条
-                        {focus.lastScanAt ? ` · ${relativeTime(focus.lastScanAt)}` : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        updateFocus(focus.id, { paused: !focus.paused });
-                      }}
-                      className="cursor-pointer rounded p-1 text-muted transition-colors hover:bg-paper hover:text-ink"
-                      title={focus.paused ? '恢复监控' : '暂停监控'}
-                      aria-label={focus.paused ? '恢复关注点' : '暂停关注点'}
-                    >
-                      {focus.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        deleteFocus(focus.id);
-                      }}
-                      className="cursor-pointer rounded p-1 text-muted transition-colors hover:bg-accent-soft hover:text-danger"
-                      title="删除关注点"
-                      aria-label="删除关注点"
-                    >
-                      <TrashIcon className="size-3.5" />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </Card>
-
-          {settings.autoScanMinutes > 0 && focuses.some((focus) => !focus.paused) && (
-            <p className="px-1 text-[11px] font-bold leading-relaxed text-muted">
-              自动扫描:每 {settings.autoScanMinutes} 分钟
-              {autoScanAt ? ` · 上次 ${clockTime(autoScanAt)}` : ' · 本页打开期间生效'}
-              <br />
-              关注点只精排新增候选，相同内容不重复扣费。
-            </p>
+          {focuses.length > 0 && (
+            <Card className="space-y-1 p-1.5">
+              {focuses.map((focus) => (
+                <MonitorRuleRow
+                  key={focus.id}
+                  name={focus.name}
+                  selected={focus.id === selectedFocusId && !editingFocus}
+                  paused={focus.paused}
+                  count={loadFocusResults(focus.id).length}
+                  lastScanAt={focus.lastScanAt}
+                  onSelect={() => {
+                    setEditingFocus(null);
+                    navigate('monitor?focus=' + encodeURIComponent(focus.id));
+                  }}
+                  onToggle={() => updateFocus(focus.id, { paused: !focus.paused })}
+                  onDelete={() => deleteFocus(focus.id)}
+                />
+              ))}
+            </Card>
           )}
+          <AutoScanInfo minutes={settings.autoScanMinutes} />
         </div>
 
         <div className="min-w-0">
           {editingFocus ? (
             <FocusEditor
+              key={editingFocus === 'new' ? 'new' : editingFocus.id}
               focus={editingFocus === 'new' ? null : editingFocus}
               settings={settings}
               onSave={saveFocus}
@@ -929,22 +705,14 @@ export default function MonitorPage({
               key={selectedFocus.id}
               focus={selectedFocus}
               settings={settings}
-              onUpdate={(patch) => updateFocus(selectedFocus.id, patch)}
               onEdit={() => setEditingFocus(selectedFocus)}
-              onCountChange={(count) =>
-                setFocusCounts((prev) =>
-                  prev[selectedFocus.id] === count
-                    ? prev
-                    : { ...prev, [selectedFocus.id]: count },
-                )
-              }
             />
           ) : (
             <Card>
               <EmptyState
                 icon={<SparkIcon className="size-7" />}
-                title="选择或新建一个关注点"
-                desc="用自然语言描述你关心什么，系统会先标签粗筛，再对新增候选做 AI 精排"
+                title="还没有关注点"
+                desc="描述你关心的主题。保存后即可用标签扫描，接入 AI 后还可以按相关度筛选。"
               />
             </Card>
           )}
@@ -962,97 +730,47 @@ export default function MonitorPage({
       {/* 关键词列表 */}
       <div className="space-y-3">
         <Card className="p-3">
-          <div className="flex gap-2">
+          <form className="flex gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            addKeyword();
+          }}>
             <input
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && addKeyword()}
-              placeholder="输入关注的关键词,如 Claude"
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setKeywordError('');
+              }}
+              placeholder="例如 Claude"
               aria-label="新建监控关键词"
-              className="h-9 min-w-0 flex-1 rounded-btn border-[3px] border-ink bg-surface px-3 text-sm font-bold outline-none transition-all duration-100 placeholder:font-medium placeholder:text-muted focus:shadow-toon-sm"
+              maxLength={120}
+              required
+              className="min-w-0 flex-1 rounded-btn border-[3px] border-ink bg-surface px-3 text-sm font-bold outline-none placeholder:font-medium placeholder:text-ink-soft focus:shadow-toon-sm"
             />
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={addKeyword}
-              className="w-9 px-0"
-              aria-label="添加关键词"
-              title="添加关键词"
-            >
-              <PlusIcon className="size-4" />
+            <Button variant="primary" type="submit" aria-label="添加关键词">
+              添加
             </Button>
-          </div>
+          </form>
+          {keywordError && <p role="status" className="mt-2 text-xs font-semibold text-ink-soft">{keywordError}</p>}
         </Card>
 
-        <Card className="p-1.5">
-          {keywords.length === 0 ? (
-            <p className="px-4 py-8 text-center text-[13px] font-semibold leading-relaxed text-muted">
-              还没有监控关键词
-              <br />
-              添加一个开始追踪热点
-            </p>
-          ) : (
-            keywords.map((k) => {
-              const on = k.id === selectedId;
-              const count = counts[k.id] ?? loadWatch(k.id).length;
-              return (
-                <div
-                  key={k.id}
-                  className={`group flex cursor-pointer items-center gap-2 rounded-nav border-[3px] border-transparent px-3 py-2.5 transition-all duration-100 ${
-                    on
-                      ? '-rotate-1 border-ink bg-yellow shadow-toon-sm'
-                      : 'hover:bg-paper'
-                  }`}
-                  onClick={() => navigate(`monitor?kw=${k.id}`)}
-                >
-                  <span
-                    className={`size-2.5 shrink-0 rounded-blob-3 ${
-                      k.paused ? 'bg-muted' : on ? 'bg-accent' : 'bg-teal'
-                    }`}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px] font-extrabold text-ink">{k.text}</p>
-                    <p className="font-mono text-[10px] font-bold text-muted">
-                      {k.paused ? '已暂停' : '监控中'} · {count} 条
-                      {k.lastScanAt ? ` · ${relativeTime(k.lastScanAt)}` : ''}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      updateKeyword(k.id, { paused: !k.paused });
-                    }}
-                    className="cursor-pointer rounded p-1 text-muted transition-colors hover:bg-paper hover:text-ink"
-                    title={k.paused ? '恢复监控' : '暂停监控'}
-                    aria-label={k.paused ? '恢复监控' : '暂停监控'}
-                  >
-                    {k.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteKeyword(k.id);
-                    }}
-                    className="cursor-pointer rounded p-1 text-muted transition-colors hover:bg-accent-soft hover:text-danger"
-                    title="删除"
-                    aria-label="删除关键词"
-                  >
-                    <TrashIcon className="size-3.5" />
-                  </button>
-                </div>
-              );
-            })
-          )}
-        </Card>
-
-        {settings.autoScanMinutes > 0 && keywords.some((k) => !k.paused) && (
-          <p className="px-1 text-[11px] font-bold leading-relaxed text-muted">
-            自动扫描:每 {settings.autoScanMinutes} 分钟
-            {autoScanAt ? ` · 上次 ${clockTime(autoScanAt)}` : ' · 本页打开期间生效'}
-          </p>
+        {keywords.length > 0 && (
+          <Card className="space-y-1 p-1.5">
+            {keywords.map((keyword) => (
+              <MonitorRuleRow
+                key={keyword.id}
+                name={keyword.text}
+                selected={keyword.id === selectedId}
+                paused={keyword.paused}
+                count={loadWatch(keyword.id).length}
+                lastScanAt={keyword.lastScanAt}
+                onSelect={() => navigate('monitor?kw=' + encodeURIComponent(keyword.id))}
+                onToggle={() => updateKeyword(keyword.id, { paused: !keyword.paused })}
+                onDelete={() => deleteKeyword(keyword.id)}
+              />
+            ))}
+          </Card>
         )}
+        <AutoScanInfo minutes={settings.autoScanMinutes} />
       </div>
 
       {/* 右侧面板 */}
@@ -1061,16 +779,13 @@ export default function MonitorPage({
           key={selected.id}
           kw={selected}
           onUpdate={(patch) => updateKeyword(selected.id, patch)}
-          onCountChange={(count) =>
-            setCounts((prev) => (prev[selected.id] === count ? prev : { ...prev, [selected.id]: count }))
-          }
         />
       ) : (
         <Card>
           <EmptyState
             icon={<TargetIcon className="size-7" />}
-            title="选择或创建一个关键词"
-            desc="热点雷达会从各平台热榜与 HackerNews 中,持续追踪与关键词相关的内容"
+            title="添加关键词开始监控"
+            desc="从各平台热榜与 Hacker News 查找包含关键词的内容，记录新命中。"
           />
         </Card>
       )}

@@ -1,6 +1,5 @@
 import type { AiAnalysis, Focus, FocusHit, Settings, WatchResult } from '../types';
-import { combinedExclude } from '../types';
-import { scanKeywords, splitTerms, type ScanOutcome } from './aggregate';
+import { splitTerms } from './aggregate';
 import { scoreFocusBatch } from './ai';
 import {
   focusCacheKey,
@@ -15,16 +14,12 @@ const MAX_AI_CANDIDATES = 20;
 const MAX_CACHE = 300;
 const MAX_RESULTS = 200;
 
-/** 关注点用于本地粗筛的词:AI 标签 + 名称分词 */
+/** 已有标签优先；兼容未保存标签的旧关注点。 */
 export function buildFocusTerms(focus: Focus): string[] {
-  const terms = [...focus.tags, ...splitTerms(focus.name)]
+  const terms = focus.tags
     .map((term) => term.trim())
     .filter(Boolean);
-  return [...new Set(terms)].slice(0, 16);
-}
-
-export function focusScanKey(focusId: string): string {
-  return `focus:${focusId}`;
+  return terms.length > 0 ? [...new Set(terms)] : splitTerms(focus.name);
 }
 
 type FocusCache = Record<string, AiAnalysis>;
@@ -94,7 +89,9 @@ export function mergeFocusHistory(
       (b.ai?.relevance ?? -1) - (a.ai?.relevance ?? -1) ||
       (b.heat ?? 0) - (a.heat ?? 0),
   );
-  return { merged: merged.slice(0, MAX_RESULTS), added };
+  const retained = merged.slice(0, MAX_RESULTS);
+  const retainedIds = new Set(retained.map((item) => item.id));
+  return { merged: retained, added: added.filter((item) => retainedIds.has(item.id)) };
 }
 
 export interface FocusApplyResult {
@@ -112,45 +109,36 @@ export async function applyFocusCandidates(
   focus: Focus,
   candidates: WatchResult[],
   settings: Settings,
+  isCurrent: () => boolean,
 ): Promise<FocusApplyResult> {
   const history = loadFocusResults(focus.id);
-  if (focus.paused) {
-    return { merged: history, added: [], usedAi: false, pending: 0 };
-  }
-
-  const historyIds = new Set(history.map((item) => item.id));
-  const cache = loadFocusCache(focus.id);
-  const seen = new Set<string>();
-  const fresh: WatchResult[] = [];
-  for (const item of candidates) {
-    if (!item.url || seen.has(item.url)) continue;
-    if (!focus.sources.includes(item.source)) continue;
-    if (historyIds.has(item.url)) continue;
-    seen.add(item.url);
-    fresh.push(item);
-  }
-
   const aiReady = Boolean(settings.openrouterKey) && focus.autoAi;
+
+  const historyById = new Map(history.map((item) => [item.id, item]));
+  const cache = loadFocusCache(focus.id);
   const hits: FocusHit[] = [];
   const uncached: WatchResult[] = [];
+  const belowThreshold = new Set<string>();
   let usedAi = false;
   let error: string | undefined;
   let pending = 0;
 
-  for (const item of fresh) {
-    const cached = cache[item.id];
-    if (cached) {
-      if (cached.relevance >= focus.minScore) {
-        hits.push(toFocusHit(item, focus.id, 'ai', cached));
-      }
-    } else {
+  for (const item of candidates) {
+    const previous = historyById.get(item.id);
+    if (previous?.ai || (!aiReady && previous)) continue;
+    const cached = aiReady ? cache[item.id] : undefined;
+    if (!cached) {
       uncached.push(item);
+    } else if (cached.relevance >= focus.minScore) {
+      hits.push(toFocusHit(item, focus.id, 'ai', cached));
+    } else {
+      belowThreshold.add(item.id);
     }
   }
 
   if (!aiReady) {
     hits.push(...uncached.map((item) => toFocusHit(item, focus.id, 'tag')));
-  } else {
+  } else if (uncached.length > 0) {
     const batch = uncached.slice(0, MAX_AI_CANDIDATES);
     pending = Math.max(0, uncached.length - batch.length);
     try {
@@ -171,38 +159,26 @@ export async function applyFocusCandidates(
         scored++;
         if (analysis.relevance >= focus.minScore) {
           hits.push(toFocusHit(item, focus.id, 'ai', analysis));
+        } else {
+          belowThreshold.add(item.id);
         }
       }
       if (scored === 0) error = 'AI 精排没有返回有效条目,已回退标签匹配';
+      else if (scored < batch.length) error = '部分候选缺少 AI 评分，已暂用标签匹配，下次扫描重试。';
     } catch (err) {
-      error = err instanceof Error ? err.message : 'AI 精排失败,已回退标签匹配';
+      const reason = err instanceof Error ? err.message : 'AI 请求失败';
+      error = `精排失败，已暂用标签匹配，下次扫描重试。原因：${reason}`;
       hits.push(...batch.map((item) => toFocusHit(item, focus.id, 'tag')));
     }
   }
 
-  const { merged, added } = mergeFocusHistory(history, hits);
-  if (hits.length > 0) saveJson(focusKey(focus.id), merged);
-  if (usedAi) saveFocusCache(focus.id, cache);
+  if (!isCurrent()) return { merged: history, added: [], usedAi, pending: 0 };
+
+  const latest = loadFocusResults(focus.id);
+  const { merged, added } = mergeFocusHistory(
+    latest.filter((item) => item.ai || !belowThreshold.has(item.id)), hits,
+  );
+  if (hits.length > 0 || latest.length !== merged.length) saveJson(focusKey(focus.id), merged);
+  if (usedAi) saveFocusCache(focus.id, { ...loadFocusCache(focus.id), ...cache });
   return { merged, added, usedAi, error, pending };
-}
-
-export interface FocusScanResult extends FocusApplyResult {
-  sourceStats: ScanOutcome['sourceStats'];
-}
-
-/** 手动扫描单个关注点;热榜只拉一轮,候选再走 AI 精排 */
-export async function scanFocus(
-  focus: Focus,
-  settings: Settings,
-): Promise<FocusScanResult> {
-  const key = focusScanKey(focus.id);
-  const outcomes = await scanKeywords([key], {
-    boards: focus.sources,
-    terms: { [key]: buildFocusTerms(focus) },
-    hnQueries: { [key]: focus.name },
-    excludes: { [key]: combinedExclude(focus.exclude, settings) },
-  });
-  const outcome = outcomes[key] ?? { results: [], sourceStats: [] };
-  const applied = await applyFocusCandidates(focus, outcome.results, settings);
-  return { ...applied, sourceStats: outcome.sourceStats };
 }

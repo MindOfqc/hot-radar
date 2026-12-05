@@ -131,7 +131,10 @@ function toBoardItem(it: Api60sItem, source: BoardId): BoardItem | null {
   const url = safeUrl(it.link ?? it.url);
   const title = it.title?.trim();
   if (!url || !title) return null;
-  return { title, url, source };
+  const content = [it.excerpt, it.detail, it.desc]
+    .find((value) => typeof value === 'string' && value.trim())
+    ?.trim().slice(0, 500);
+  return { title, url, source, content };
 }
 
 /** 快照封面会缓存到 public/covers，本地路径需要拼上部署 base。 */
@@ -191,6 +194,7 @@ async function fetchFrom60s(
           ...base,
           heat: Number.isFinite(heat) ? heat : undefined,
           heatLabel: formatHeat(heat),
+        cover: safeUrl(it.cover),
         },
       ];
     }
@@ -241,6 +245,7 @@ function normalizeSnapshot(raw: unknown): SnapshotFile | null {
         heat: typeof it.heat === 'number' ? it.heat : undefined,
         heatLabel: typeof it.heatLabel === 'string' ? it.heatLabel : undefined,
         extra: typeof it.extra === 'string' ? it.extra : undefined,
+        content: typeof it.content === 'string' ? it.content.slice(0, 500) : undefined,
         cover: resolveCover(it.cover),
       });
     }
