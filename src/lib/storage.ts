@@ -284,8 +284,7 @@ export function removeKey(key: string): void {
 
 /* ---------- 同页数据更新广播 ----------
  * saveJson/removeKey 后通知本页其他 useLocalState 订阅者重新读取,
- * 解决"页面级写入(如自动扫描)后组件视图不刷新"的问题。
- * 订阅方通过 skipPersist 跳过回写,避免 写入→通知→再写入 的死循环。 */
+ * 解决页面级写入（如自动扫描）后组件视图不刷新的问题。 */
 const LOCAL_UPDATE_EVENT = 'hotradar:local-update';
 
 function notifyLocalUpdate(key: string): void {
@@ -309,47 +308,39 @@ export function downloadFile(filename: string, text: string, mime = 'text/plain'
 /** 带持久化的 useState,并监听其他标签页的修改 */
 export function useLocalState<T>(key: string, initial: T) {
   const [value, setValue] = useState<T>(() => loadJson(key, initial));
+  const valueRef = useRef(value);
   const initialRef = useRef(initial);
-  const skipPersist = useRef(false);
 
-  useEffect(() => {
-    if (skipPersist.current) {
-      skipPersist.current = false;
-      return;
-    }
+  const update = useCallback((next: T | ((previous: T) => T)) => {
+    const value = typeof next === 'function' ? (next as (previous: T) => T)(valueRef.current) : next;
+    if (Object.is(valueRef.current, value)) return;
     saveJson(key, value);
-  }, [key, value]);
+    valueRef.current = value;
+    setValue(value);
+  }, [key]);
 
   useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== PREFIX + key) return;
-      if (e.newValue === null) {
-        skipPersist.current = true;
-        setValue(initialRef.current);
-        return;
-      }
-      try {
-        setValue(JSON.parse(e.newValue) as T);
-      } catch {
-        /* 忽略坏数据 */
-      }
+    const reload = () => {
+      valueRef.current = loadJson(key, initialRef.current);
+      setValue(valueRef.current);
     };
-    // 同页广播:其他组件写入同一 key 时重新读取(删除时回落到初始值)
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PREFIX + key || e.key === null) reload();
+    };
     const onLocalUpdate = (e: Event) => {
       const detail = (e as CustomEvent<{ key?: string }>).detail;
-      if (detail?.key !== key) return;
-      skipPersist.current = true;
-      setValue(loadJson(key, initialRef.current));
+      if (detail?.key === key) reload();
     };
     window.addEventListener('storage', onStorage);
     window.addEventListener(LOCAL_UPDATE_EVENT, onLocalUpdate);
+    reload();
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(LOCAL_UPDATE_EVENT, onLocalUpdate);
     };
   }, [key]);
 
-  return [value, setValue] as const;
+  return [value, update] as const;
 }
 
 /** 导出全部本地数据(用于备份);AI 密钥永不写入备份 */
@@ -469,5 +460,8 @@ export function useReload(callback: () => void) {
 /** 读取设置并合并默认值,保证旧版本 localStorage 数据缺少新字段时不崩溃 */
 export function useSettings() {
   const [value, setValue] = useLocalState<Settings>('settings', DEFAULT_SETTINGS);
-  return [{ ...DEFAULT_SETTINGS, ...value }, setValue] as const;
+  const update = useCallback((next: Settings | ((previous: Settings) => Settings)) => {
+    setValue((previous) => typeof next === 'function' ? next({ ...DEFAULT_SETTINGS, ...previous }) : next);
+  }, [setValue]);
+  return [{ ...DEFAULT_SETTINGS, ...value }, update] as const;
 }

@@ -189,6 +189,21 @@ function SkeletonRows() {
 
 type BoardResults = Partial<Record<BoardId, BoardFetchResult>>;
 
+function displayResult(
+  result: BoardFetchResult | null | undefined,
+  snapshot: SnapshotFile | null,
+  id: BoardId,
+  failed: Set<string>,
+): BoardFetchResult | null {
+  const items = applySnapshotCovers(result?.items ?? [], snapshot?.boards[id]);
+  if (items.some((item) => item.cover && !failed.has(coverFailureKey(item)))) {
+    return result ? { ...result, items } : null;
+  }
+  const fallback = snapshotBoardResult(snapshot, id);
+  if (fallback?.items.some((item) => item.cover && !failed.has(coverFailureKey(item)))) return fallback;
+  return result ?? fallback;
+}
+
 function AggregateView({
   snap,
   boards,
@@ -196,6 +211,7 @@ function AggregateView({
   setResults,
   failedCoverKeys,
   onCoverFail,
+  onRetryCovers,
 }: {
   snap: SnapshotFile | null;
   boards: BoardMeta[];
@@ -203,6 +219,7 @@ function AggregateView({
   setResults: Dispatch<SetStateAction<BoardResults>>;
   failedCoverKeys: Set<string>;
   onCoverFail: (item: BoardFetchResult['items'][number]) => void;
+  onRetryCovers: () => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [settings] = useSettings();
@@ -271,29 +288,29 @@ function AggregateView({
     };
   }, [load]);
 
-  const liveCount = boards.filter((board) => (getCachedBoard(board.id) ?? results[board.id])?.from === 'live').length;
-  const snapshotCount = boards.filter((board) => (getCachedBoard(board.id) ?? results[board.id])?.from === 'snapshot').length;
+  const liveCount = boards.filter((board) => displayResult(getCachedBoard(board.id) ?? results[board.id], snap, board.id, failedCoverKeys)?.from === 'live').length;
+  const snapshotCount = boards.filter((board) => displayResult(getCachedBoard(board.id) ?? results[board.id], snap, board.id, failedCoverKeys)?.from === 'snapshot').length;
 
   return (
     <Card>
-      <div className="flex items-center gap-2.5 border-b-[3px] border-dashed border-ink/20 px-5 pb-3 pt-4">
+      <div className="flex flex-wrap items-center gap-2.5 border-b-[3px] border-dashed border-ink/20 px-4 pb-3 pt-4 sm:px-5">
         <span className="grid size-9 -rotate-6 place-items-center rounded-blob-1 border-toon bg-accent-soft shadow-toon-sm">
           <FlameIcon className="size-[21px]" />
         </span>
         <span className="text-[17px] font-black">聚合总览</span>
-        <span className="font-mono text-[10px] font-black tracking-[2px] text-muted">ALL-IN-ONE</span>
+        <span className="hidden font-mono text-[10px] font-black tracking-[2px] text-muted sm:inline">ALL-IN-ONE</span>
         <span className="font-mono text-xs font-extrabold text-muted" aria-live="polite">
           实时 {liveCount}/{boards.length}
           {snapshotCount > 0 ? ` · 快照 ${snapshotCount}` : ''}
         </span>
-        <Button variant="secondary" size="sm" className="ml-auto" onClick={() => void load(true)} disabled={loading}>
+        <Button variant="secondary" size="sm" className="ml-auto shrink-0 whitespace-nowrap" onClick={() => { onRetryCovers(); void load(true); }} disabled={loading}>
           {loading ? <Spinner className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
           全部刷新
         </Button>
       </div>
 
       {boards.map((b) => {
-        const r = getCachedBoard(b.id) ?? results[b.id];
+        const r = displayResult(getCachedBoard(b.id) ?? results[b.id], snap, b.id, failedCoverKeys);
         const all = applySnapshotCovers(r?.items ?? [], snap?.boards[b.id]).filter(
           (it) => Boolean(it.cover) && !failedCoverKeys.has(coverFailureKey(it)),
         );
@@ -363,7 +380,8 @@ export default function BoardsPage() {
   }, []);
   // 聚合页在后台用第一个榜预热 useBoard,切到单榜即秒开
   const activeBoard: BoardId = active === 'all' ? 'weibo' : active;
-  const { state, loading, reload } = useBoard(activeBoard, snap);
+  const { state: boardState, loading, reload } = useBoard(activeBoard, snap);
+  const state = displayResult(boardState, snap, activeBoard, failedCoverKeys);
 
   const excludeActive = settings.globalExclude.trim() !== '';
   const meta = boardMeta(activeBoard);
@@ -391,7 +409,8 @@ export default function BoardsPage() {
       const result = active !== 'all' && b.id === activeBoard
         ? state
         : getCachedBoard(b.id) ?? results[b.id];
-      const items = applySnapshotCovers(result?.items ?? snap?.boards[b.id] ?? [], snap?.boards[b.id]);
+      const shown = displayResult(result, snap, b.id, failedCoverKeys);
+      const items = shown?.items ?? [];
       return items.some((item) => item.cover && !failedCoverKeys.has(coverFailureKey(item)));
     }),
     [active, activeBoard, state, results, snap, failedCoverKeys],
@@ -497,7 +516,7 @@ export default function BoardsPage() {
                 {state.from === 'snapshot' ? '快照' : '实时'} · {relativeTime(state.fetchedAt)}更新
               </span>
             )}
-            <Button variant="secondary" size="sm" onClick={reload} disabled={loading}>
+            <Button variant="secondary" size="sm" onClick={() => { setFailedCoverKeys(new Set()); reload(); }} disabled={loading}>
               {loading ? <Spinner className="size-3.5" /> : <RefreshIcon className="size-3.5" />}
               刷新
             </Button>
@@ -516,7 +535,7 @@ export default function BoardsPage() {
           </span>
           {loading
             ? '正在刷新实时数据,当前先展示最近一次快照。'
-            : '实时接口暂时不可用,当前展示最近一次快照(每日自动更新)。'}
+            : '当前展示最近一次带图快照，实时数据可能缺少可用图片。'}
         </div>
       )}
 
@@ -529,6 +548,7 @@ export default function BoardsPage() {
           setResults={setResults}
           failedCoverKeys={failedCoverKeys}
           onCoverFail={markCoverFailed}
+          onRetryCovers={() => setFailedCoverKeys(new Set())}
         />
       )}
 

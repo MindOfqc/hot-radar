@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { PageId } from '../lib/router';
 import { useNotices } from '../lib/notices';
 import { useAuth } from '../lib/auth';
@@ -29,7 +29,7 @@ type NavItem = {
 
 const DESKTOP_NAV: NavItem[] = [
   { id: 'boards', label: '热榜总览', icon: FlameIcon },
-  { id: 'monitor', label: '关键词监控', icon: TargetIcon },
+  { id: 'monitor', label: '热点监控', icon: TargetIcon },
   { id: 'search', label: '全网搜索', icon: SearchIcon },
   { id: 'chat', label: '对话室', icon: ChatIcon },
   { id: 'dashboard', label: '数据看板', icon: ChartIcon },
@@ -46,7 +46,7 @@ const MOBILE_NAV: NavItem[] = [
 
 const PAGE_TITLES: Record<PageId, { title: string; sub: string }> = {
   boards: { title: '热榜总览', sub: 'BOARDS' },
-  monitor: { title: '关键词监控', sub: 'MONITOR' },
+  monitor: { title: '热点监控', sub: 'MONITOR' },
   search: { title: '全网搜索', sub: 'SEARCH' },
   dashboard: { title: '数据看板', sub: 'INSIGHTS' },
   chat: { title: '对话室', sub: 'LOUNGE' },
@@ -96,25 +96,38 @@ function NoticeBell({ navigate }: { navigate: (to: string) => void }) {
   const { notices, unread, markRead, markAllRead, clear } = useNotices();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
 
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) setOpen(false);
     };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setOpen(false);
+      trigger.current?.focus();
+    };
     document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      document.removeEventListener('keydown', onEscape);
+    };
   }, [open]);
 
   return (
-    <div className="relative" ref={ref}>
+    <div className="sm:relative" ref={ref}>
       <button
+        ref={trigger}
         type="button"
         onClick={() => setOpen((v) => !v)}
         className="relative grid size-[42px] cursor-pointer place-items-center rounded-blob-1 border-toon bg-yellow shadow-toon-sm transition-all duration-150 hover:-translate-x-px hover:-translate-y-px hover:rotate-3 hover:shadow-toon active:translate-x-0.5 active:translate-y-0.5 active:shadow-toon-none"
         title="通知中心"
         aria-label={`通知中心${unread > 0 ? `,${unread} 条未读` : ''}`}
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
       >
         <BellIcon bodyFill="#fff" className="size-[21px]" />
         {unread > 0 && (
@@ -125,7 +138,12 @@ function NoticeBell({ navigate }: { navigate: (to: string) => void }) {
       </button>
 
       {open && (
-        <div className="animate-rise absolute right-0 top-[52px] z-50 w-[min(22rem,calc(100vw-2.5rem))] overflow-hidden rounded-card border-toon bg-surface shadow-toon">
+        <div
+          id={panelId}
+          role="region"
+          aria-label="通知列表"
+          className="animate-rise absolute inset-x-4 top-full z-50 overflow-hidden rounded-card border-toon bg-surface shadow-toon sm:left-auto sm:right-0 sm:top-[52px] sm:w-88"
+        >
           <div className="flex items-center justify-between border-b-[3px] border-dashed border-ink/20 px-4 py-2.5">
             <span className="text-[13px] font-black text-ink">通知中心</span>
             <div className="flex gap-1">
@@ -143,7 +161,7 @@ function NoticeBell({ navigate }: { navigate: (to: string) => void }) {
               </button>
             </div>
           </div>
-          <div className="max-h-96 overflow-y-auto">
+          <div className="max-h-[min(24rem,calc(100dvh-12rem))] overflow-y-auto">
             {notices.length === 0 ? (
               <p className="px-4 py-10 text-center text-[13px] font-semibold text-muted">暂无通知</p>
             ) : (
@@ -155,10 +173,10 @@ function NoticeBell({ navigate }: { navigate: (to: string) => void }) {
                     markRead(n.id);
                     if (n.focusId) {
                       setOpen(false);
-                      navigate(`monitor?focus=${n.focusId}`);
+                      navigate(`monitor?focus=${encodeURIComponent(n.focusId)}`);
                     } else if (n.keywordId) {
                       setOpen(false);
-                      navigate(`monitor?kw=${n.keywordId}`);
+                      navigate(`monitor?kw=${encodeURIComponent(n.keywordId)}`);
                     }
                   }}
                   className={`block w-full cursor-pointer border-b-[2.5px] border-dashed border-ink/10 px-4 py-3 text-left transition-colors last:border-0 hover:bg-yellow-soft ${

@@ -20,6 +20,8 @@ export interface BoardItem {
   heatLabel?: string;
   /** 补充信息,如知乎回答数、HN 评论数 */
   extra?: string;
+  /** 来源提供的正文摘要 */
+  content?: string;
   cover?: string;
   source: BoardId;
 }
@@ -32,7 +34,7 @@ export interface Keyword {
   /** 命中后需要排除的词,逗号/空格分隔 */
   exclude?: string;
   paused: boolean;
-  /** 扫描后是否自动跑 AI 分析 */
+  /** 手动扫描后是否自动跑 AI 分析 */
   autoAi: boolean;
   createdAt: number;
   lastScanAt?: number;

@@ -2,12 +2,14 @@ import type { BoardId, BoardItem, WatchResult } from '../types';
 import { BOARDS, fetchBoardsShared } from './boards';
 import { hnSearch } from './hackernews';
 
+const TERM_SEPARATOR = /[\s,，、/|·.。:;；!！?？_/\\]+/;
+
 /** 把关键词拆成可用于匹配的词元(小写、去停用) */
 export function splitTerms(keyword: string): string[] {
   const raw = keyword
     .toLowerCase()
     // 保留连字符,避免 deepseek-v3 被拆成过于宽泛的 deepseek
-    .split(/[\s,，、/|·.。:;；!！?？_/\\]+/)
+    .split(TERM_SEPARATOR)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
   return [...new Set(raw.length > 0 ? raw : [keyword.toLowerCase()])];
@@ -21,7 +23,11 @@ function matches(text: string, terms: string[]): boolean {
 /** 文本是否命中排除词(供榜单页等展示过滤使用) */
 export function matchesExclude(text: string, exclude: string | undefined): boolean {
   if (!exclude?.trim()) return false;
-  return matches(text, splitTerms(exclude));
+  return matches(text, exclude.split(TERM_SEPARATOR).filter(Boolean));
+}
+
+function boardText(item: BoardItem) {
+  return [item.title, item.content, item.extra].filter(Boolean).join(' ');
 }
 
 export interface ScanOptions {
@@ -40,7 +46,14 @@ export interface ScanOptions {
 export interface ScanOutcome {
   results: WatchResult[];
   /** 各数据源命中情况 */
-  sourceStats: { source: string; total: number; matched: number; ok: boolean }[];
+  sourceStats: {
+    source: BoardId;
+    total: number;
+    matched: number;
+    ok: boolean;
+    snapshot?: boolean;
+    partial?: boolean;
+  }[];
 }
 
 type SourceStat = ScanOutcome['sourceStats'][number];
@@ -52,6 +65,7 @@ function toResults(id: BoardId, items: BoardItem[]): WatchResult[] {
     title: it.title,
     url: it.url,
     source: id,
+    content: it.content,
     heat: it.heat,
     heatLabel: it.heatLabel,
     foundAt: Date.now(),
@@ -60,7 +74,7 @@ function toResults(id: BoardId, items: BoardItem[]): WatchResult[] {
 
 /** 一次扫描内共享的聚合器:边到边累积、按 url 去重、按热度排序 */
 function createAggregator(boardIds: BoardId[], onPartial?: (partial: ScanOutcome) => void) {
-  const stats = new Map<string, SourceStat>();
+  const stats = new Map<BoardId, SourceStat>();
   const collected: WatchResult[] = [];
   const seen = new Set<string>();
 
@@ -74,7 +88,7 @@ function createAggregator(boardIds: BoardId[], onPartial?: (partial: ScanOutcome
 
   return {
     snapshot,
-    add(source: string, matched: WatchResult[], stat: SourceStat) {
+    add(source: BoardId, matched: WatchResult[], stat: SourceStat) {
       for (const item of matched) {
         if (!item.url || seen.has(item.url)) continue;
         seen.add(item.url);
@@ -94,17 +108,15 @@ function createAggregator(boardIds: BoardId[], onPartial?: (partial: ScanOutcome
  */
 export async function scanKeyword(keyword: string, opts: ScanOptions = {}): Promise<ScanOutcome> {
   const terms = splitTerms(keyword);
-  const excludeTerms = opts.exclude?.trim() ? splitTerms(opts.exclude) : [];
-  const hit = (text: string) => matches(text, terms) && !matches(text, excludeTerms);
+  const hit = (text: string) => matches(text, terms) && !matchesExclude(text, opts.exclude);
   const boardIds = opts.boards ?? BOARDS.map((b) => b.id);
   const agg = createAggregator(boardIds, opts.onPartial);
 
   const hnTask = boardIds.includes('hackernews')
     ? hnSearch(keyword, { byDate: true, withinDays: 7, limit: opts.hnLimit ?? 15 })
-        .catch(() => [] as WatchResult[])
         .then((rows) => {
           const matched = rows.filter(
-            (r) => !matches(`${r.title} ${r.content ?? ''}`, excludeTerms),
+            (r) => !matchesExclude(`${r.title} ${r.content ?? ''}`, opts.exclude),
           );
           agg.add('hackernews', matched, {
             source: 'hackernews',
@@ -112,7 +124,9 @@ export async function scanKeyword(keyword: string, opts: ScanOptions = {}): Prom
             matched: matched.length,
             ok: true,
           });
-        })
+        }, () => agg.add('hackernews', [], {
+          source: 'hackernews', total: 0, matched: 0, ok: false,
+        }))
     : Promise.resolve();
 
   await Promise.all([
@@ -124,13 +138,14 @@ export async function scanKeyword(keyword: string, opts: ScanOptions = {}): Prom
       onBoard: (id, fetched) => {
         const matched = toResults(
           id,
-          fetched.items.filter((it) => hit(`${it.title} ${it.extra ?? ''}`)),
+          fetched.items.filter((it) => hit(boardText(it))),
         );
         agg.add(id, matched, {
           source: id,
           total: fetched.items.length,
           matched: matched.length,
           ok: fetched.items.length > 0,
+          snapshot: fetched.from === 'snapshot',
         });
       },
     }),
@@ -165,106 +180,73 @@ export function mergeHistory(
   }
   const merged = [...byId.values()].sort((a, b) => (b.heat ?? 0) - (a.heat ?? 0));
   // 历史最多保留 200 条,控制多关键词场景下的 localStorage 体积
-  return { merged: merged.slice(0, 200), added };
+  const retained = merged.slice(0, 200);
+  const retainedIds = new Set(retained.map((item) => item.id));
+  return { merged: retained, added: added.filter((item) => retainedIds.has(item.id)) };
 }
 
-export interface BatchScanOptions {
-  /** 参与扫描的热榜平台 */
-  boards?: BoardId[];
-  /** HN 搜索拉取条数 */
-  hnLimit?: number;
-  /** 每个关键词各自的排除词,按关键词文本索引 */
-  excludes?: Record<string, string | undefined>;
-  /** 自定义匹配词(关注点标签);缺省时用关键词分词 */
-  terms?: Record<string, string[]>;
-  /** 自定义 HN 查询语句;缺省时用索引文本 */
-  hnQueries?: Record<string, string>;
-  /** 忽略共享缓存,强制重拉各榜 */
-  force?: boolean;
+export interface MonitorQuery {
+  id: string;
+  terms: string[];
+  exclude?: string;
+  boards: BoardId[];
+  hnQueries: string[];
 }
 
-/**
- * 批量扫描多个关键词:热榜只拉取一次全量共享,HN 按关键词各自搜索。
- * 自动轮询多个关键词时用它替代逐个 scanKeyword,把请求数从 N×源 降到 源+N。
- */
+/** 扫描规则共享榜单请求，同一个 HN 查询只发送一次。 */
 export async function scanKeywords(
-  texts: string[],
-  opts: BatchScanOptions = {},
-): Promise<Record<string, ScanOutcome>> {
-  const boardIds = opts.boards ?? BOARDS.map((b) => b.id);
-  const [boardResults, hnLists] = await Promise.all([
+  queries: MonitorQuery[],
+  force = false,
+): Promise<Map<string, ScanOutcome>> {
+  const boardIds = [...new Set(queries.flatMap((query) => query.boards))];
+  const hnQueries = [...new Set(queries
+    .filter((query) => query.boards.includes('hackernews'))
+    .flatMap((query) => query.hnQueries.map((text) => text.toLowerCase())))];
+  const hnResults = new Map<string, WatchResult[]>();
+  let cursor = 0;
+
+  async function searchHn() {
+    while (cursor < hnQueries.length) {
+      const query = hnQueries[cursor++];
+      try {
+        hnResults.set(query, await hnSearch(query, { byDate: true, withinDays: 7, limit: 15 }));
+      } catch {
+        // 缺少该查询的结果表示请求失败，空数组表示请求成功但无命中。
+      }
+    }
+  }
+
+  const [boards] = await Promise.all([
     fetchBoardsShared(boardIds.filter((id) => id !== 'hackernews'), {
-      force: opts.force,
-      concurrency: 3,
-      gapMs: 120,
-      timeoutMs: 8_000,
+      force, concurrency: 3, gapMs: 120, timeoutMs: 8_000,
     }),
-    Promise.all(
-      boardIds.includes('hackernews')
-        ? texts.map((text) =>
-            hnSearch(opts.hnQueries?.[text] ?? text, {
-              byDate: true,
-              withinDays: 7,
-              limit: opts.hnLimit ?? 15,
-            }).catch(() => [] as WatchResult[]),
-          )
-        : texts.map(() => Promise.resolve([] as WatchResult[])),
-    ),
+    Promise.all(Array.from({ length: Math.min(3, hnQueries.length) }, searchHn)),
   ]);
 
-  const outcomes: Record<string, ScanOutcome> = {};
-  texts.forEach((text, index) => {
-    const terms = opts.terms?.[text] ?? splitTerms(text);
-    const excludeTerms = opts.excludes?.[text]?.trim() ? splitTerms(opts.excludes[text]!) : [];
-    const hit = (value: string) => matches(value, terms) && !matches(value, excludeTerms);
+  return new Map(queries.map((query) => {
+    const agg = createAggregator(query.boards);
+    const hit = (text: string) => matches(text, query.terms) && !matchesExclude(text, query.exclude);
 
-    const sourceStats: ScanOutcome['sourceStats'] = [];
-    const results: WatchResult[] = [];
+    for (const source of query.boards) {
+      if (source === 'hackernews') {
+        const batches = query.hnQueries.map((text) => hnResults.get(text.toLowerCase()));
+        const successful = batches.filter((batch) => batch !== undefined);
+        const rows = [...new Map(successful.flat().map((item) => [item.url, item])).values()];
+        const matched = rows.filter((item) => hit(item.title + ' ' + (item.content ?? '')));
+        agg.add(source, matched, {
+          source, total: rows.length, matched: matched.length, ok: successful.length > 0,
+          partial: successful.length > 0 && successful.length < batches.length,
+        });
+        continue;
+      }
 
-    for (const [id, fetched] of Object.entries(boardResults)) {
-      const matched = fetched.items
-        .filter((it) => hit(`${it.title} ${it.extra ?? ''}`))
-        .map<WatchResult>((it) => ({
-          id: it.url,
-          title: it.title,
-          url: it.url,
-          source: id as BoardId,
-          heat: it.heat,
-          heatLabel: it.heatLabel,
-          foundAt: Date.now(),
-        }));
-      sourceStats.push({
-        source: id,
-        total: fetched.items.length,
-        matched: matched.length,
-        ok: fetched.items.length > 0,
+      const board = boards[source];
+      const matched = toResults(source, board.items.filter((item) => hit(boardText(item))));
+      agg.add(source, matched, {
+        source, total: board.items.length, matched: matched.length, ok: board.items.length > 0,
+        snapshot: board.from === 'snapshot',
       });
-      results.push(...matched);
     }
-
-    if (boardIds.includes('hackernews')) {
-      const hnResults = hnLists[index] ?? [];
-      const hnMatched = hnResults.filter(
-        (r) => !matches(`${r.title} ${r.content ?? ''}`, excludeTerms),
-      );
-      sourceStats.push({
-        source: 'hackernews',
-        total: hnResults.length,
-        matched: hnMatched.length,
-        ok: true,
-      });
-      results.push(...hnMatched);
-    }
-
-    const seen = new Set<string>();
-    const unique = results.filter((r) => {
-      if (!r.url || seen.has(r.url)) return false;
-      seen.add(r.url);
-      return true;
-    });
-    unique.sort((a, b) => (b.heat ?? 0) - (a.heat ?? 0));
-    outcomes[text] = { results: unique, sourceStats };
-  });
-
-  return outcomes;
+    return [query.id, agg.snapshot()];
+  }));
 }
