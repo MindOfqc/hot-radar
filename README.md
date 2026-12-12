@@ -13,7 +13,7 @@
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-4-38BDF8?logo=tailwindcss&logoColor=white)](https://tailwindcss.com)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![CI](https://github.com/rwzdk/hot-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/rwzdk/hot-radar/actions/workflows/ci.yml)
+[![CI](https://github.com/MindOfqc/hot-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/MindOfqc/hot-radar/actions/workflows/ci.yml)
 [![在线体验](https://img.shields.io/badge/在线体验-qoder.website-D8452A)](https://hot-radar-j8vzdjdlheu.qoder.website)
 
 **在线体验:https://hot-radar-j8vzdjdlheu.qoder.website**
@@ -52,7 +52,7 @@
 需要 **Node.js 22.12+**（仓库带 `.nvmrc`，CI 使用 Node 22）。
 
 ```bash
-git clone https://github.com/rwzdk/hot-radar.git
+git clone https://github.com/MindOfqc/hot-radar.git
 cd hot-radar
 npm ci
 npm run dev        # http://localhost:5174
@@ -253,7 +253,7 @@ v1.1–1.3 的产品与交互思路参考了以下长期维护的开源项目,�
 
 ## 更新日志
 
-版本变更记录见 [CHANGELOG.md](CHANGELOG.md),各版本详细说明见 [Releases](https://github.com/rwzdk/hot-radar/releases)。
+版本变更记录见 [CHANGELOG.md](CHANGELOG.md),各版本详细说明见 [Releases](https://github.com/MindOfqc/hot-radar/releases)。
 
 ## License
 
